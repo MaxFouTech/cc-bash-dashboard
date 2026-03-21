@@ -59,6 +59,13 @@ def main():
             sql = t.get("queryText", "")
             if not sql:
                 continue
+            # Simulate Grafana variable interpolation for "All" / default state
+            sql = sql.replace("${project}", "$__all")
+            sql = sql.replace("${category}", "$__all")
+            sql = sql.replace("${security}", "all")
+            # Time range: use epoch ms for 2020-01-01 to 2030-01-01
+            sql = sql.replace("${__from}", "1577836800000")
+            sql = sql.replace("${__to}", "1893456000000")
             try:
                 resp = query_grafana(sql)
                 result = resp.get("results", {}).get("A", {})
