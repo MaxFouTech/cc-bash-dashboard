@@ -1,0 +1,28 @@
+{
+  "$schema": "https://raw.githubusercontent.com/grafana/grafana/main/docs/sources/developers/plugins/plugin.schema.json",
+  "type": "app",
+  "name": "Claude Code Assistant",
+  "id": "claudecode-assistant-app",
+  "info": {
+    "description": "Ask Claude Code about any panel directly from the dashboard menu",
+    "author": { "name": "Claude Code Bash Analyzer" },
+    "version": "0.1.0",
+    "logos": {
+      "small": "img/logo.svg",
+      "large": "img/logo.svg"
+    }
+  },
+  "dependencies": {
+    "grafanaDependency": ">=11.0.0",
+    "plugins": []
+  },
+  "extensions": {
+    "addedLinks": [
+      {
+        "title": "Ask Claude Code",
+        "description": "Ask Claude Code to analyze this panel's data",
+        "targets": ["grafana/dashboard/panel/menu"]
+      }
+    ]
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "grafana-assistant": { "command": "bun", "args": ["./channel.ts"] }
+  }
+}
