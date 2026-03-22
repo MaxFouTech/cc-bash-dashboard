@@ -3,8 +3,8 @@
  * Claude Code Channel Server for Grafana integration.
  *
  * Two-way MCP channel that bridges Grafana's "Ask Claude Code" panel menu
- * with a Claude Code session. Receives questions via HTTP POST from the
- * Grafana plugin, forwards them to Claude Code, and returns Claude's answer.
+ * with a Claude Code session. Receives questions via HTTP POST, streams
+ * progress updates via SSE, and returns Claude's final answer.
  */
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -13,14 +13,19 @@ import {
   CallToolRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 
-// Pending responses — keyed by request_id
-const pending = new Map<string, (answer: string) => void>();
+// Per-request state: SSE writer + final answer resolver
+interface RequestState {
+  sseWriter: WritableStreamDefaultWriter | null;
+  resolve: ((answer: string) => void) | null;
+}
+
+const requests = new Map<string, RequestState>();
 let nextId = 1;
 
 const DB_PATH = new URL("./claude_bash.db", import.meta.url).pathname;
 
 const mcp = new Server(
-  { name: "grafana-assistant", version: "0.1.0" },
+  { name: "grafana-assistant", version: "0.2.0" },
   {
     capabilities: {
       experimental: { "claude/channel": {} },
@@ -38,8 +43,9 @@ To check the schema, run: sqlite3 ${DB_PATH} ".schema"
 Key tables: bash_commands (the main table with all extracted commands).
 Key views: v_sessions, v_kill_restart.
 
-Use your tools to investigate the question (query the database, read files, etc.) then ALWAYS call the "reply" tool with the request_id from the tag.
-CRITICAL: The user is waiting in a web UI modal. They will NOT see your answer unless you call the reply tool. Never skip calling reply.`,
+WORKFLOW: Before each step, call the "progress" tool with the request_id and a short status message (e.g. "Querying database...", "Analyzing 67 records..."). The user sees these in real-time. After investigating, call "reply" with the final answer.
+
+CRITICAL: The user is waiting in a web UI modal. Always call progress during work and reply at the end. Never skip calling reply.`,
   }
 );
 
@@ -47,9 +53,29 @@ CRITICAL: The user is waiting in a web UI modal. They will NOT see your answer u
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
     {
+      name: "progress",
+      description:
+        "Send a short progress update to the user while you work. Call this before each step.",
+      inputSchema: {
+        type: "object" as const,
+        properties: {
+          request_id: {
+            type: "string",
+            description: "The request_id from the channel tag",
+          },
+          status: {
+            type: "string",
+            description:
+              "Short status message, e.g. 'Querying database...', 'Found 42 records, analyzing...'",
+          },
+        },
+        required: ["request_id", "status"],
+      },
+    },
+    {
       name: "reply",
       description:
-        "Send an answer back to the Grafana dashboard user. You MUST call this after investigating.",
+        "Send the final answer to the user. Call this once after all investigation is done.",
       inputSchema: {
         type: "object" as const,
         properties: {
@@ -59,7 +85,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           text: {
             type: "string",
-            description: "The answer to display to the user",
+            description: "The final answer (supports markdown)",
           },
         },
         required: ["request_id", "text"],
@@ -70,25 +96,43 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
 
 // Tool execution
 mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
-  if (req.params.name === "reply") {
-    const { request_id, text } = req.params.arguments as {
-      request_id: string;
-      text: string;
-    };
-    const resolve = pending.get(request_id);
-    if (resolve) {
-      resolve(text);
-      pending.delete(request_id);
+  const { name } = req.params;
+  const args = req.params.arguments as Record<string, string>;
+
+  if (name === "progress") {
+    const state = requests.get(args.request_id);
+    if (state?.sseWriter) {
+      const data = JSON.stringify({ type: "progress", status: args.status });
+      await state.sseWriter.write(`data: ${data}\n\n`);
     }
     return { content: [{ type: "text" as const, text: "sent" }] };
   }
-  throw new Error(`unknown tool: ${req.params.name}`);
+
+  if (name === "reply") {
+    const state = requests.get(args.request_id);
+    if (state) {
+      // Send final answer via SSE
+      if (state.sseWriter) {
+        const data = JSON.stringify({ type: "answer", text: args.text });
+        await state.sseWriter.write(`data: ${data}\n\n`);
+        await state.sseWriter.close();
+      }
+      // Also resolve the promise (for non-SSE clients)
+      if (state.resolve) {
+        state.resolve(args.text);
+      }
+      requests.delete(args.request_id);
+    }
+    return { content: [{ type: "text" as const, text: "sent" }] };
+  }
+
+  throw new Error(`unknown tool: ${name}`);
 });
 
 // Connect to Claude Code over stdio
 await mcp.connect(new StdioServerTransport());
 
-// HTTP server — receives questions from the Grafana plugin
+// HTTP server
 Bun.serve({
   port: 8788,
   hostname: "127.0.0.1",
@@ -96,7 +140,7 @@ Bun.serve({
     const url = new URL(req.url);
     const corsHeaders = {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "POST, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
     };
 
@@ -104,21 +148,31 @@ Bun.serve({
       return new Response(null, { status: 204, headers: corsHeaders });
     }
 
+    // POST /ask — submit a question, get back a request_id
     if (url.pathname === "/ask" && req.method === "POST") {
       const body = (await req.json()) as Record<string, any>;
       const question = body.question as string;
       const request_id = String(nextId++);
 
-      // Build meta — only string values, safe keys (letters/digits/underscores)
+      // Create request state
+      requests.set(request_id, { sseWriter: null, resolve: null });
+
+      // Build meta
       const meta: Record<string, string> = { request_id };
       if (body.panelId) meta.panel_id = String(body.panelId);
       if (body.pluginId) meta.plugin_id = String(body.pluginId);
-      if (body.panelTitle) meta.panel_title = String(body.panelTitle).replace(/[^a-zA-Z0-9_ ]/g, '');
+      if (body.panelTitle)
+        meta.panel_title = String(body.panelTitle).replace(
+          /[^a-zA-Z0-9_ ]/g,
+          ""
+        );
 
-      // Build content: question + panel data for context
+      // Build content
       let content = question;
       if (body.panelData) {
-        content += "\n\nPanel data:\n" + JSON.stringify(body.panelData).substring(0, 4000);
+        content +=
+          "\n\nPanel data:\n" +
+          JSON.stringify(body.panelData).substring(0, 4000);
       }
 
       // Forward to Claude Code
@@ -127,18 +181,64 @@ Bun.serve({
         params: { content, meta },
       });
 
-      // Wait for Claude's reply (120s timeout)
-      const answer = await new Promise<string>((resolve) => {
-        pending.set(request_id, resolve);
-        setTimeout(() => {
-          if (pending.has(request_id)) {
-            pending.delete(request_id);
-            resolve("(Timed out waiting for Claude Code to respond)");
-          }
-        }, 120_000);
-      });
+      // Return request_id — client will connect to SSE stream
+      return Response.json({ request_id }, { headers: corsHeaders });
+    }
 
-      return Response.json({ request_id, answer }, { headers: corsHeaders });
+    // GET /ask/stream/:id — SSE stream for progress + final answer
+    if (
+      url.pathname.startsWith("/ask/stream/") &&
+      req.method === "GET"
+    ) {
+      const request_id = url.pathname.split("/").pop()!;
+      const state = requests.get(request_id);
+
+      if (!state) {
+        return Response.json(
+          { error: "Unknown request_id" },
+          { status: 404, headers: corsHeaders }
+        );
+      }
+
+      const { readable, writable } = new TransformStream();
+      const writer = writable.getWriter();
+      const encoder = new TextEncoder();
+
+      // Wrap writer to handle string encoding
+      const sseWriter = {
+        write: async (chunk: string) => {
+          await writer.write(encoder.encode(chunk));
+        },
+        close: async () => {
+          await writer.close();
+        },
+      } as unknown as WritableStreamDefaultWriter;
+
+      state.sseWriter = sseWriter;
+
+      // Timeout: close stream after 120s
+      setTimeout(async () => {
+        if (requests.has(request_id)) {
+          const data = JSON.stringify({
+            type: "answer",
+            text: "(Timed out waiting for Claude Code to respond)",
+          });
+          try {
+            await sseWriter.write(`data: ${data}\n\n`);
+            await sseWriter.close();
+          } catch {}
+          requests.delete(request_id);
+        }
+      }, 120_000);
+
+      return new Response(readable, {
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        },
+      });
     }
 
     return new Response("not found", { status: 404, headers: corsHeaders });

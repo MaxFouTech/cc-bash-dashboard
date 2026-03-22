@@ -66,6 +66,7 @@ function renderMarkdown(md: string): string {
 export function AskClaudeModal({ context, onDismiss }: Props) {
   const [question, setQuestion] = useState('');
   const [answer, setAnswer] = useState('');
+  const [progress, setProgress] = useState('');
   const [loading, setLoading] = useState(false);
   const [connected, setConnected] = useState<boolean | null>(null);
 
@@ -87,6 +88,7 @@ export function AskClaudeModal({ context, onDismiss }: Props) {
     if (!question.trim()) return;
     setLoading(true);
     setAnswer('');
+    setProgress('Sending to Claude Code...');
 
     try {
       let panelData: any = null;
@@ -101,6 +103,7 @@ export function AskClaudeModal({ context, onDismiss }: Props) {
         }));
       }
 
+      // Step 1: Submit question, get request_id
       const res = await fetch(CHANNEL_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -116,11 +119,35 @@ export function AskClaudeModal({ context, onDismiss }: Props) {
         }),
       });
 
-      const result = await res.json();
-      setAnswer(result.answer || 'No answer received');
+      const { request_id } = await res.json();
+
+      // Step 2: Connect to SSE stream for progress + answer
+      const streamUrl = CHANNEL_URL.replace('/ask', `/ask/stream/${request_id}`);
+      const eventSource = new EventSource(streamUrl);
+
+      eventSource.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          if (data.type === 'progress') {
+            setProgress(data.status);
+          } else if (data.type === 'answer') {
+            setAnswer(data.text || 'No answer received');
+            setProgress('');
+            setLoading(false);
+            eventSource.close();
+          }
+        } catch {}
+      };
+
+      eventSource.onerror = () => {
+        setAnswer('Connection to Claude Code lost');
+        setProgress('');
+        setLoading(false);
+        eventSource.close();
+      };
     } catch (err: any) {
       setAnswer(`Error: ${err.message}`);
-    } finally {
+      setProgress('');
       setLoading(false);
     }
   };
@@ -261,6 +288,35 @@ export function AskClaudeModal({ context, onDismiss }: Props) {
           {loading ? 'Waiting for Claude...' : 'Ask Claude Code'}
         </button>
       </div>
+
+      {/* Progress indicator */}
+      {progress && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '8px 12px',
+            background: '#1a1a2e',
+            border: '1px solid #333',
+            borderRadius: '6px',
+            fontSize: '13px',
+            color: '#c4a7ff',
+          }}
+        >
+          <span style={{
+            display: 'inline-block',
+            width: '10px',
+            height: '10px',
+            borderRadius: '50%',
+            border: '2px solid #c4a7ff',
+            borderTopColor: 'transparent',
+            animation: 'spin 0.8s linear infinite',
+          }} />
+          {progress}
+          <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
+        </div>
+      )}
 
       {answer && (
         <div

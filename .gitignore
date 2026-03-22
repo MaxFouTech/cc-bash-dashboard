@@ -4,3 +4,9 @@ dashboard.json
 __pycache__/
 *.pyc
 .DS_Store
+node_modules/
+dist/
+bun.lock
+package-lock.json
+grafana-cc-channel-poc/
+test-results/
